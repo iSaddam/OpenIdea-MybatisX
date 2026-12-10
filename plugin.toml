@@ -1,0 +1,133 @@
+id = "isaddam.mybatisx"
+name = "MyBatisX"
+version = "0.1.0"
+description = "MyBatis / MyBatis-Plus support for OpenIDEA: Java and XML navigation, completion, inspections, JPA statement generation, code generation and SQL formatting."
+authors = ["iSaddam"]
+license = "Apache-2.0"
+homepage = "https://github.com/iSaddam/OpenIdea-MybatisX"
+categories = ["frameworks", "tools"]
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:mybatis", "on-command:*"]
+
+[capabilities]
+required = ["project.read", "editor.read", "editor.write", "storage"]
+optional = ["project.write", "database.schema"]
+
+[capabilities.reasons]
+"project.write" = "生成 Mapper XML、实体、Service、Controller 等代码文件。"
+"database.schema" = "从已连接的数据源读取表结构，用于生成实体和 CRUD 代码。"
+
+[[contributes.providers]]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols"]
+languages = ["java"]
+
+[[contributes.providers]]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols"]
+languages = ["xml"]
+
+[[contributes.providers]]
+kinds = ["completion", "formatting"]
+languages = ["sql"]
+
+[[contributes.documentIndexers]]
+extensions = ["java", "xml"]
+
+[[contributes.views]]
+id = "mybatis"
+title = "MyBatisX"
+icon = "plugin"
+location = "right"
+detail = true
+
+[[contributes.commands]]
+id = "refresh"
+title = "MyBatisX: 刷新 Mapper 树"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "open-counterpart"
+title = "MyBatisX: 跳转到 Mapper / XML"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "generate-mapper-xml"
+title = "MyBatisX: 生成 Mapper XML"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "generate-statement"
+title = "MyBatisX: 生成 SQL 语句"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "generate-param"
+title = "MyBatisX: 生成 @Param 注解"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "generate-crud"
+title = "MyBatisX: 生成 MyBatis-Plus CRUD 方法"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "generate-code"
+title = "MyBatisX: 从数据库生成代码"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "format-sql"
+title = "MyBatisX: 格式化 SQL"
+category = "MyBatisX"
+
+[[contributes.commands]]
+id = "open-source"
+title = "MyBatisX: 打开声明"
+category = "MyBatisX"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-statement"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-param"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-crud"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-mapper-xml"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "format-sql"
+when = "editorLangId == sql || editorLangId == xml"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "mybatis"
+command = "open-source"
+when = "viewItemKind == stmt"
+
+[[contributes.searchCategories]]
+id = "mybatis"
+title = "MyBatis"
+
+[[contributes.fileTemplates]]
+id = "mapper-xml"
+name = "MyBatis Mapper XML"
+extension = "xml"
+path = "templates/mapper.xml"
+variables = [
+    { name = "NAMESPACE", prompt = "Mapper 接口全限定名，例如 com.example.UserMapper" },
+]
+
+[contributes.settings]
+schema = "settings.schema.json"

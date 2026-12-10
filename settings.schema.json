@@ -1,0 +1,59 @@
+{
+  "properties": {
+    "mapperXmlDir": {
+      "type": "string",
+      "title": "Mapper XML 目录",
+      "description": "生成 Mapper XML 时使用的项目相对目录。留空时与接口同目录，找不到 resources 时使用 src/main/resources/mapper。",
+      "default": "src/main/resources/mapper"
+    },
+    "basePackage": {
+      "type": "string",
+      "title": "代码生成基础包名",
+      "description": "从数据库生成实体、Mapper、Service、Controller 时的默认包名。",
+      "default": "com.example"
+    },
+    "author": {
+      "type": "string",
+      "title": "作者",
+      "description": "生成代码的 @author 注释。",
+      "default": ""
+    },
+    "useLombok": {
+      "type": "boolean",
+      "title": "实体使用 Lombok",
+      "description": "开启后实体使用 @Data，不再生成 getter/setter。",
+      "default": true
+    },
+    "generateComments": {
+      "type": "boolean",
+      "title": "生成中文注释",
+      "description": "为生成的字段、方法和 SQL 添加中文注释。",
+      "default": true
+    },
+    "entitySuffix": {
+      "type": "string",
+      "title": "实体类后缀",
+      "description": "例如 DO、Entity；留空表示不加后缀。",
+      "default": ""
+    },
+    "tablePrefix": {
+      "type": "string",
+      "title": "表名前缀",
+      "description": "生成实体类名时去掉的表名前缀，多个用逗号分隔，例如 t_,sys_。",
+      "default": ""
+    },
+    "logicDeleteColumn": {
+      "type": "string",
+      "title": "逻辑删除字段",
+      "description": "生成实体时识别为 @TableLogic 的列名，留空表示不生成。",
+      "default": "deleted"
+    },
+    "jpaStyle": {
+      "type": "string",
+      "title": "方法名生成风格",
+      "enum": ["mybatis-plus", "jpa"],
+      "description": "生成 SQL 时优先识别的方法名前缀风格。",
+      "default": "mybatis-plus"
+    }
+  }
+}
