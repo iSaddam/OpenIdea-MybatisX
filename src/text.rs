@@ -107,7 +107,7 @@ pub fn mask_java(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut state = State::Normal;
     let mut chars = text.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
+    while let Some((index, ch)) = chars.next() {
         match state {
             State::Normal => {
                 if ch == '/' && chars.peek().is_some_and(|(_, c)| *c == '/') {
@@ -121,7 +121,8 @@ pub fn mask_java(text: &str) -> String {
                     chars.next();
                     state = State::BlockComment;
                 } else if ch == '"' {
-                    if text[out.len()..].starts_with("\"\"") {
+                    // 文本块以三个引号开头；用两引号判断会把空字符串误判成文本块。
+                    if text[index..].starts_with("\"\"\"") {
                         out.push_str("   ");
                         chars.next();
                         chars.next();
@@ -186,7 +187,7 @@ pub fn mask_java(text: &str) -> String {
                 }
             }
             State::TextBlock => {
-                if ch == '"' && text[out.len()..].starts_with("\"\"") {
+                if ch == '"' && text[index..].starts_with("\"\"\"") {
                     out.push_str("   ");
                     chars.next();
                     chars.next();
@@ -199,6 +200,8 @@ pub fn mask_java(text: &str) -> String {
             }
         }
     }
+    // 遮蔽必须与原文等长，否则后续按字节定位会错位到多字节字符中间。
+    debug_assert_eq!(out.len(), text.len(), "遮蔽长度与原文不一致");
     out
 }
 
@@ -275,6 +278,28 @@ mod tests {
         assert_eq!(masked.len(), src.len());
         assert!(masked.contains("class A"));
         assert!(!masked.contains("hi"));
+    }
+
+    #[test]
+    fn mask_keeps_byte_length_with_multibyte_chars() {
+        // 遮蔽结果必须与原文等长，否则按字节定位会错位到多字节字符中间。
+        let src = "// 中文注释\r\npublic class A { String s = \"值\"; }\r\n";
+        assert_eq!(mask_java(src).len(), src.len());
+    }
+
+    #[test]
+    fn mask_handles_empty_string_without_treating_it_as_text_block() {
+        // 空字符串曾被误判为文本块，导致字节偏移错位。
+        let src = "String a = \"\"; String b = \"x\";";
+        let masked = mask_java(src);
+        assert_eq!(masked.len(), src.len());
+        assert!(masked.starts_with("String a = "));
+    }
+
+    #[test]
+    fn mask_handles_text_block() {
+        let src = "String a = \"\"\"\n  内容\n  \"\"\";";
+        assert_eq!(mask_java(src).len(), src.len());
     }
 
     #[test]

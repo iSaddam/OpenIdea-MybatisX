@@ -359,7 +359,15 @@ fn parse_members(
             }
         }
         let paren = find_top_level(&cleaned, '(');
-        if let Some(paren) = paren {
+        // 顶层 `=` 表示字段带初始值，字段初始化器里的 Lambda（`r -> {`）不能当成方法声明。
+        let assign = find_top_level(&cleaned, '=');
+        let is_field = match (assign, paren) {
+            (Some(assign), Some(paren)) => assign < paren,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => true,
+        };
+        if !is_field && let Some(paren) = paren {
             let name_end = header_mask[..paren].trim_end().len();
             let name_start = header_mask[..name_end]
                 .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
@@ -368,8 +376,11 @@ fn parse_members(
             if !name.is_empty()
                 && !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "new")
             {
-                let close = find_matching(header_mask, paren, '(', ')').unwrap_or(paren);
-                let params = parse_params(text, masked, start + paren + 1, start + close);
+                // 括号不配对时按无参数处理，避免用 paren 兜底产生倒置区间。
+                let params = match find_matching(header_mask, paren, '(', ')') {
+                    Some(close) => parse_params(text, masked, start + paren + 1, start + close),
+                    None => Vec::new(),
+                };
                 let before = header_mask[..name_start].trim_end();
                 let return_type = clean_type(before);
                 methods.push(Method {
@@ -384,7 +395,7 @@ fn parse_members(
                     has_body: body_at.is_some(),
                 });
             }
-        } else if (!header_mask.contains('=') || header_mask.contains("[]"))
+        } else if is_field
             && let Some(field) = parse_field(text, masked, start, header_end, annotations)
         {
             fields.push(field);
@@ -399,7 +410,8 @@ fn find_top_level(masked: &str, needle: char) -> Option<usize> {
     for (i, ch) in masked.char_indices() {
         match ch {
             '<' => depth += 1,
-            '>' => depth -= 1,
+            // Lambda 的 `->` 不是泛型闭合。
+            '>' if !masked[i..].starts_with("->") => depth -= 1,
             c if c == needle && depth <= 0 => return Some(i),
             _ => {}
         }
@@ -478,7 +490,13 @@ fn parse_field(
 
 fn parse_params(text: &str, masked: &str, start: usize, end: usize) -> Vec<Param> {
     let mut out = Vec::new();
+    if start >= end {
+        return out;
+    }
     for part in split_spans(masked, start, end, ',') {
+        if part.0 >= part.1 {
+            continue;
+        }
         let annotations = parse_annotations(text, masked, part.0, part.1);
         let mut cleaned = masked[part.0..part.1].to_owned();
         for a in &annotations {
@@ -524,7 +542,9 @@ fn split_spans(text: &str, start: usize, end: usize, sep: char) -> Vec<(usize, u
         let ch = text[i..].chars().next().unwrap_or(' ');
         match ch {
             '(' | '<' | '[' => depth += 1,
-            ')' | '>' | ']' => depth -= 1,
+            // Lambda 的 `->` 不是泛型闭合，否则深度会提前归零。
+            '>' if !text[i..].starts_with("->") => depth -= 1,
+            ')' | ']' => depth -= 1,
             c if c == sep && depth == 0 => {
                 out.push((part, i));
                 part = i + c.len_utf8();
@@ -631,5 +651,47 @@ public class User {
         assert_eq!(ty.table_name().as_deref(), Some("sys_user"));
         assert_eq!(ty.fields.len(), 2);
         assert_eq!(ty.fields[1].name, "username");
+    }
+
+    #[test]
+    fn treats_lambda_field_initializer_as_field() {
+        // Lambda 的 `-> {` 曾被当成方法声明，导致参数区间倒置并 panic。
+        let src = r#"
+package com.example;
+
+public class ExecManage {
+    private final ExecutorService reader = Executors.newFixedThreadPool(4, r -> {
+        Thread thread = new Thread(r, "reader");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private String name;
+}
+"#;
+        let ty = parse_java(src).unwrap();
+        assert_eq!(ty.methods.len(), 0);
+        assert_eq!(ty.fields.len(), 2);
+        assert_eq!(ty.fields[0].name, "reader");
+        assert_eq!(ty.fields[1].name, "name");
+    }
+
+    #[test]
+    fn keeps_methods_with_generic_params() {
+        let src = r#"
+package com.example;
+
+public class Holder {
+    public java.util.Map<String, java.util.List<Integer>> group(
+            java.util.Map<String, Integer> input, String key) {
+        return null;
+    }
+}
+"#;
+        let ty = parse_java(src).unwrap();
+        assert_eq!(ty.methods.len(), 1);
+        assert_eq!(ty.methods[0].name, "group");
+        assert_eq!(ty.methods[0].params.len(), 2);
+        assert_eq!(ty.methods[0].params[1].name, "key");
     }
 }
