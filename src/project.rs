@@ -1,5 +1,5 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
 use openidea_plugin::{ConnectedDataSource, Location, Project, TextQuery};
@@ -100,17 +100,27 @@ fn toml_string(value: &str) -> String {
 }
 
 /// 读取一个 Mapper 接口及其 XML。
-pub fn load_mapper(project: &Project, java_path: &str) -> Option<MapperFile> {
+pub fn load_mapper(
+    project: &Project,
+    java_path: &str,
+    xmls: &BTreeMap<String, String>,
+) -> Option<MapperFile> {
     let java_text = project.read_file(java_path).ok()?;
     let java = parse_java(&java_text)?;
     if !java.is_mapper() {
         return None;
     }
-    let (xml_path, xml) = find_xml(project, &java);
-    let xml_text = xml_path
-        .as_ref()
-        .and_then(|p| project.read_file(p).ok())
+    let linked = xmls.get(&java.fqn);
+    // namespace 写错时按同名文件找，供检查提示；此时不算关联上。
+    let path = linked.or_else(|| {
+        let suffix = format!("/{}.xml", java.name);
+        xmls.values().find(|path| path.ends_with(&suffix))
+    });
+    let xml_text = path
+        .and_then(|path| project.read_file(path).ok())
         .unwrap_or_default();
+    let xml = parse_mapper(&xml_text);
+    let xml_path = linked.filter(|_| xml.is_some()).cloned();
     Some(MapperFile {
         java_path: java_path.to_owned(),
         java_text,
@@ -119,6 +129,42 @@ pub fn load_mapper(project: &Project, java_path: &str) -> Option<MapperFile> {
         xml,
         xml_text,
     })
+}
+
+/// 项目里全部 Mapper XML：namespace → 文件。
+///
+/// 只搜一次。逐个 Mapper 去搜时，每个约 20 ms，几百个就超过宿主给一次调用的 5 秒。
+pub fn mapper_xmls(project: &Project) -> BTreeMap<String, String> {
+    let query = TextQuery {
+        pattern: r#"namespace\s*=\s*["'][\w.$]+["']"#.into(),
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["*.xml".into()],
+        exclude: vec![],
+    };
+    let mut found = project
+        .search_text(&query, 10_000)
+        .map(|found| found.matches)
+        .unwrap_or_default();
+    found.sort_by(|a, b| a.location.path.cmp(&b.location.path));
+    let mut out = BTreeMap::new();
+    for hit in found {
+        let path = hit.location.path;
+        // `<cache-ref namespace="…">` 指的是别的 Mapper；构建产物是源文件的副本。
+        if hit.line.contains("cache-ref") || path.contains("/target/") || path.contains("/build/") {
+            continue;
+        }
+        let namespace = hit
+            .line
+            .split("namespace")
+            .nth(1)
+            .and_then(|rest| rest.split(['"', '\'']).nth(1));
+        if let Some(namespace) = namespace {
+            out.entry(namespace.to_owned()).or_insert(path);
+        }
+    }
+    out
 }
 
 /// 按 namespace 找 Mapper 接口。
@@ -262,9 +308,10 @@ pub fn scan_mappers(project: &Project, limit: u32) -> Vec<MapperFile> {
         .find_files("**/*Mapper.java", limit)
         .unwrap_or_default();
     paths.sort();
+    let xmls = mapper_xmls(project);
     let mut out = Vec::new();
     for path in paths {
-        if let Some(mapper) = load_mapper(project, &path) {
+        if let Some(mapper) = load_mapper(project, &path, &xmls) {
             out.push(mapper);
         }
     }

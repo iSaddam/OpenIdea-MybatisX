@@ -41,6 +41,8 @@ impl Views for PanelView {
         };
         match message["op"].as_str().unwrap_or("") {
             "ready" => {
+                // 任务打开期间，宿主把这次调用的时限从 5 秒放宽到 60 秒。
+                let _task = host::begin_task("MyBatisX-R: 读取 Mapper", false);
                 let payload = json!({
                     "op": "init",
                     "locale": host::locale(),
@@ -52,6 +54,8 @@ impl Views for PanelView {
                 let id = message["id"].as_u64().unwrap_or(0);
                 let method = message["method"].as_str().unwrap_or("");
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                let _task = matches!(method, "getSnapshot" | "refreshIndex")
+                    .then(|| host::begin_task("MyBatisX-R: 读取 Mapper", false));
                 let reply = match handle_rpc(method, &params, ctx) {
                     Ok(data) => json!({"op": "rpc-result", "id": id, "ok": true, "data": data}),
                     Err(error) => {
@@ -675,13 +679,16 @@ fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                     // MB105/MB106：`${}` 注入风险与缺少 WHERE 的写语句。
                     for statement in &xml.statements {
                         let body = node_body(&mapper.xml_text, statement);
+                        // 正文从开始标签之后算起，偏移要加在正文起点上。
+                        let body_at = opening_tag_end(&mapper.xml_text, statement.start)
+                            .unwrap_or(statement.start);
                         for r in crate::xml::param_refs(body) {
                             if r.kind == '$' {
                                 issues.push(issue_json(
                                     path,
                                     &mapper.xml_text,
-                                    statement.start + r.start,
-                                    statement.start + r.end,
+                                    body_at + r.start,
+                                    body_at + r.end,
                                     "warning",
                                     "MB105",
                                     "不建议使用 ${} 文本拼接，存在 SQL 注入风险",
@@ -985,6 +992,13 @@ public class UserQueryService {
             "src/main/resources/mapper/UserMapper.xml",
             "<mapper namespace=\"example.UserMapper\"><select id=\"find\">select 1</select></mapper>",
         );
+        answer_searches(
+            &mock,
+            vec![(
+                "src/main/resources/mapper/UserMapper.xml".into(),
+                "<mapper namespace=\"example.UserMapper\">".into(),
+            )],
+        );
         let ctx = mock.invocation();
         let snapshot = build_snapshot(&ctx, false);
         assert_eq!(snapshot["mappers"].as_array().unwrap().len(), 1);
@@ -993,5 +1007,79 @@ public class UserQueryService {
         assert_eq!(snapshot, again, "同一 generation 应复用缓存结果");
         let refreshed = build_snapshot(&ctx, true);
         assert_eq!(refreshed["mappers"].as_array().unwrap().len(), 1);
+    }
+
+    /// 宿主按文件内容回答 namespace 搜索，并数出搜了几次。
+    fn answer_searches(
+        mock: &MockHost,
+        files: Vec<(String, String)>,
+    ) -> std::rc::Rc<std::cell::Cell<usize>> {
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let searches = count.clone();
+        mock.on_search(move |query, _| {
+            searches.set(searches.get() + 1);
+            let needle = if query.regex {
+                "namespace="
+            } else {
+                &query.pattern
+            };
+            let matches = files.iter().filter_map(|(path, text)| {
+                let line = text.lines().find(|line| line.contains(needle))?;
+                Some(openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: path.clone(),
+                        range: Default::default(),
+                    },
+                    line: line.to_owned(),
+                })
+            });
+            Ok(openidea_plugin::TextSearch {
+                matches: matches.collect(),
+                limit_hit: false,
+            })
+        });
+        count
+    }
+
+    #[test]
+    fn snapshot_searches_once_however_many_mappers() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/many"));
+        let mut xmls = Vec::new();
+        for i in 0..300 {
+            let java =
+                format!("package a;\n@Mapper\npublic interface T{i}Mapper {{ void find(); }}");
+            mock.add_file(&format!("/many/java/T{i}Mapper.java"), &java);
+            // 文件名和接口名不同，只能靠 namespace 关联。
+            let path = format!("/many/xml/t{i}.xml");
+            let xml = format!(
+                "<mapper namespace=\"a.T{i}Mapper\"><select id=\"find\">select 1</select></mapper>"
+            );
+            mock.add_file(&path, &xml);
+            xmls.push((path, xml));
+        }
+        let searches = answer_searches(&mock, xmls);
+        let snapshot = build_snapshot(&mock.invocation(), true);
+        assert_eq!(snapshot["mappers"].as_array().unwrap().len(), 300);
+        assert_eq!(snapshot["xmlMappers"].as_array().unwrap().len(), 300);
+        assert_eq!(searches.get(), 1);
+    }
+
+    #[test]
+    fn interpolation_issue_points_at_the_placeholder_next_to_chinese_text() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/zh"));
+        mock.add_file(
+            "/zh/UserMapper.java",
+            "package a;\n@Mapper\npublic interface UserMapper { void find(); }",
+        );
+        let xml = "<mapper namespace=\"a.UserMapper\">\n<select id=\"find\">\n select 1 -- 之后按后台排序\n order by ${sort} -- 排序后\n</select></mapper>";
+        mock.add_file("/zh/User.xml", xml);
+        answer_searches(&mock, vec![("/zh/User.xml".into(), xml.into())]);
+        let snapshot = build_snapshot(&mock.invocation(), true);
+        let issues = snapshot["issues"].as_array().unwrap();
+        let issue = issues.iter().find(|i| i["code"] == "MB105").unwrap();
+        assert_eq!(issue["range"]["start"], json!({"line": 3, "character": 10}));
+        assert_eq!(issue["range"]["end"], json!({"line": 3, "character": 17}));
     }
 }
