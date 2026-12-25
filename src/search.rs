@@ -2,7 +2,7 @@
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::{Error, Invocation, Location, TextQuery};
 
-use crate::project::load_mapper;
+use crate::java::parse_java;
 use crate::xml::parse_mapper;
 
 #[derive(Default)]
@@ -43,24 +43,23 @@ impl SearchProvider for MybatisSearch {
         paths.sort();
         paths.dedup();
         for path in paths {
-            let Some(mapper) = load_mapper(&project, &path) else {
+            let Ok(text) = project.read_file(&path) else {
                 continue;
             };
-            for method in &mapper.java.methods {
+            let Some(java) = parse_java(&text).filter(|java| java.is_mapper()) else {
+                continue;
+            };
+            for method in &java.methods {
                 if !needle.is_empty() && !method.name.to_ascii_lowercase().contains(&needle) {
                     continue;
                 }
                 items.push(SearchItem {
-                    id: format!("{}#{}", mapper.java.fqn, method.name),
+                    id: format!("{}#{}", java.fqn, method.name),
                     title: method.name.clone(),
-                    description: Some(format!("{} · {}", mapper.java.fqn, method.return_type)),
+                    description: Some(format!("{} · {}", java.fqn, method.return_type)),
                     target: SearchTarget::Location(Location {
                         path: path.clone(),
-                        range: crate::text::range(
-                            &project.read_file(&path).unwrap_or_default(),
-                            method.name_start,
-                            method.name_end,
-                        ),
+                        range: crate::text::range(&text, method.name_start, method.name_end),
                     }),
                 });
                 if items.len() >= limit as usize {
