@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::codegen::{self, GenSettings};
 use crate::project::{MapperFile, scan_mappers};
 use crate::sql_log;
-use crate::sql_preview;
+use crate::sql_preview::{self, SqlDialect};
 use crate::templates;
 use crate::xml::{MapperXml, XmlNode};
 
@@ -130,6 +130,15 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| Error::Invalid("SQL 为空".into()))?;
             let max_rows = params["maxRows"].as_u64().unwrap_or(100).min(1000) as u32;
+            // 宿主会原样执行收到的 SQL，日志里的 UPDATE / DELETE 误点一下就会改数据，
+            // 所以这里和 Mapper XML 运行器一样只放行单条只读查询。
+            let dialect = crate::project::connected_data_sources(&project)
+                .iter()
+                .find(|source| source.source_id == source_id)
+                .map_or(SqlDialect::Standard, |source| {
+                    SqlDialect::from_driver(&source.driver)
+                });
+            crate::sql_run::ensure_readonly_query(sql, dialect)?;
             let result = project.database_execute_query(source_id, sql, Some(max_rows))?;
             serde_json::to_value(result).map_err(|error| Error::Invalid(error.to_string()))
         }
@@ -993,5 +1002,36 @@ public class UserQueryService {
         assert_eq!(snapshot, again, "同一 generation 应复用缓存结果");
         let refreshed = build_snapshot(&ctx, true);
         assert_eq!(refreshed["mappers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn execute_sql_only_accepts_one_read_only_query() {
+        let mock = MockHost::install();
+        let root = mock.invocation().project().unwrap().root().unwrap();
+        mock.set_connected_data_sources(
+            &root,
+            vec![openidea_plugin::ConnectedDataSource {
+                source_id: "dev".into(),
+                name: "dev".into(),
+                driver: "postgres".into(),
+                database: None,
+            }],
+        );
+        let run = |sql: &str| {
+            // 宿主对每条 SQL 都有结果，被拒绝只能是插件自己拦下的。
+            mock.set_database_query_result(&root, "dev", sql, Default::default());
+            let params = json!({"sourceId": "dev", "sql": sql});
+            handle_rpc("executeSql", &params, &mock.invocation())
+        };
+        assert!(run("select * from t where id = 1").is_ok());
+        for sql in [
+            "delete from t where id = 1",
+            "UPDATE t SET a = 1",
+            "insert into t values (1)",
+            "select 1; delete from t",
+            "with x as (delete from t returning *) select * from x",
+        ] {
+            assert!(run(sql).is_err(), "不应执行：{sql}");
+        }
     }
 }

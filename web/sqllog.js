@@ -195,7 +195,7 @@ function entriesHtml(log, zh) {
             </div>
             <div class="mb-row">
               <button class="mb-btn" data-entry-action="copy" data-index="${index}">${text(zh, "复制 SQL", "Copy SQL")}</button>
-              <button class="mb-btn primary" data-entry-action="run" data-index="${index}">${text(zh, "执行 SQL", "Run on DB")}</button>
+              <button class="mb-btn primary" data-entry-action="run" data-index="${index}" ${["insert", "update", "delete"].includes(entry.kind) ? `disabled title="${escapeHtml(text(zh, "写语句请在查询控制台里执行", "Run statements that write from the Console"))}"` : ""}>${text(zh, "执行 SQL", "Run on DB")}</button>
               <button class="mb-btn" data-entry-action="console" data-index="${index}">${text(zh, "查询控制台", "Console")}</button>
               <button class="mb-btn" data-entry-action="output" data-index="${index}">Output</button>
             </div>

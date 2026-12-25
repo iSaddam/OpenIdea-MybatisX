@@ -262,7 +262,7 @@ enum SqlToken {
 }
 
 /// 严格校验渲染后的最终 SQL 为单条只读查询语句，阻止写操作、多语句及行锁子句。
-fn ensure_readonly_query(sql: &str, dialect: SqlDialect) -> Result<(), Error> {
+pub(crate) fn ensure_readonly_query(sql: &str, dialect: SqlDialect) -> Result<(), Error> {
     if sql.contains('\0') {
         return Err(Error::Invalid("SQL 不能包含 NUL 字符".into()));
     }

@@ -75,7 +75,7 @@ export function renderDynamicSql(root, appState) {
             <button id="ds-render" class="mb-btn primary" ${!current || state.busy ? "disabled" : ""}>${text(zh, "渲染 SQL", "Render SQL")}</button>
             <button id="ds-copy" class="mb-btn" ${!state.sql ? "disabled" : ""}>${text(zh, "复制", "Copy")}</button>
             <button id="ds-output" class="mb-btn" ${!state.sql ? "disabled" : ""}>Output</button>
-            <button id="ds-run" class="mb-btn" ${!state.sql || !state.sourceId ? "disabled" : ""}>${text(zh, "执行", "Run")}</button>
+            <button id="ds-run" class="mb-btn" ${!state.sql || !state.sourceId || current?.kind !== "select" ? "disabled" : ""} title="${escapeHtml(text(zh, "只能执行 SELECT", "SELECT only"))}">${text(zh, "执行", "Run")}</button>
           </div>
           <textarea id="ds-params" class="mb-textarea" spellcheck="false">${escapeHtml(state.params)}</textarea>
           <div class="mb-empty">${text(
