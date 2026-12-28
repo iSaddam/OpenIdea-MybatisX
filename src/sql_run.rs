@@ -5,6 +5,7 @@ use openidea_plugin::{
     ConnectedDataSource, Error, Invocation, NotificationLevel, PluginDataSource, host,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::sql_preview::{SqlDialect, render_with_mapper_for_dialect};
 use crate::xml::{MapperXml, XmlNode, param_refs, parse_mapper};
@@ -1773,9 +1774,10 @@ fn build_sql_config(
     )
     .and_then(|value| expand_placeholders(&value).ok())
     .filter(|value| !value.is_empty());
+    let id = source_id(source_key, &endpoint, username.as_deref());
     let options = host_safe_options(&endpoint.driver, endpoint.options);
     let source = PluginDataSource {
-        id: source_id(source_key),
+        id,
         name: plugin_source_name(label),
         driver: endpoint.driver,
         host: endpoint.host,
@@ -2524,8 +2526,8 @@ fn config_file_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// 根据配置路径生成稳定且不含敏感信息的数据源 id。
-fn source_id(path: &str) -> String {
+/// 同一个配置文件的数据源 id 的共同前缀；0.5.1 及以前直接用它作 id。
+fn source_id_prefix(path: &str) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in path.as_bytes() {
         hash ^= u64::from(*byte);
@@ -2534,22 +2536,95 @@ fn source_id(path: &str) -> String {
     format!("mybatisx-sql-{hash:016x}")
 }
 
+/// 数据源 id：配置路径加上连接目标的 SHA-256，不含密码。
+///
+/// 宿主按 id 保存密码。驱动、地址、端口、库、用户或任何连接参数（包括加密方式，也包括不会下发给宿主的）
+/// 变了就换一个 id，旧密码不会发给新的目标。
+fn source_id(path: &str, endpoint: &JdbcEndpoint, user: Option<&str>) -> String {
+    let mut options = endpoint.options.clone();
+    options.sort();
+    let target = json!([
+        endpoint.driver,
+        endpoint.host,
+        endpoint.port,
+        endpoint.database,
+        user,
+        options,
+    ]);
+    let digest = Sha256::digest(target.to_string());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{hex}", source_id_prefix(path))
+}
+
+/// 删除同一个配置文件以前的数据源，连同宿主保存的密码。
+fn remove_replaced_sources(host: &impl SourceHost, config: &SqlConfig) -> Result<(), Error> {
+    let id = &config.source.id;
+    let Some((prefix, _)) = id.rsplit_once('-') else {
+        return Ok(());
+    };
+    for old in host.owned_sources()? {
+        let same_file = old
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        if same_file && old != *id {
+            match host.remove(&old) {
+                // 另一个窗口已经删掉了。
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 连接时用到的宿主数据源接口；测试里换成按 id 保存密码的假宿主。
+trait SourceHost {
+    fn owned_sources(&self) -> Result<Vec<String>, Error>;
+    fn upsert(&self, config: &SqlConfig) -> Result<(), Error>;
+    fn remove(&self, id: &str) -> Result<(), Error>;
+    fn set_credential(&self, id: &str, password: &str) -> Result<(), Error>;
+    fn connect(&self, id: &str) -> Result<(), Error>;
+    fn connected(&self) -> Result<Vec<ConnectedDataSource>, Error>;
+}
+
+impl SourceHost for openidea_plugin::Project {
+    fn owned_sources(&self) -> Result<Vec<String>, Error> {
+        self.data_sources()
+    }
+    fn upsert(&self, config: &SqlConfig) -> Result<(), Error> {
+        upsert_config_source(self, config)
+    }
+    fn remove(&self, id: &str) -> Result<(), Error> {
+        self.remove_data_source(id)
+    }
+    fn set_credential(&self, id: &str, password: &str) -> Result<(), Error> {
+        self.set_data_source_credential(id, password)
+    }
+    fn connect(&self, id: &str) -> Result<(), Error> {
+        self.connect_data_source(id)
+    }
+    fn connected(&self) -> Result<Vec<ConnectedDataSource>, Error> {
+        self.connected_data_sources()
+    }
+}
+
 /// 将配置写入宿主安全数据源并连接，密码不会进入日志或普通配置字段。
-fn connect_config(project: &openidea_plugin::Project, config: &SqlConfig) -> Result<String, Error> {
+fn connect_config(host: &impl SourceHost, config: &SqlConfig) -> Result<String, Error> {
+    remove_replaced_sources(host, config)?;
     let mut last_error = None;
     for attempt in 0..2 {
         // 每次运行都同步插件数据源，用户从数据库工具窗口删除或停用后可以自动恢复。
-        upsert_config_source(project, config)?;
+        host.upsert(config)?;
         if let Some(password) = config.password.as_deref() {
-            project.set_data_source_credential(&config.source.id, password)?;
+            host.set_credential(&config.source.id, password)?;
         }
         // upsert 会让宿主断开旧连接；在同步完成后再拍快照，避免把已存在的插件连接错误排除。
-        let before = project.connected_data_sources()?;
-        if let Err(error) = project.connect_data_source(&config.source.id) {
+        let before = host.connected()?;
+        if let Err(error) = host.connect(&config.source.id) {
             last_error = Some(error);
             continue;
         }
-        let after = project.connected_data_sources()?;
+        let after = host.connected()?;
         match match_connected_source(&before, &after, config) {
             Some(source_id) => return Ok(source_id),
             None => {
@@ -2618,18 +2693,20 @@ fn match_connected_source(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
 
     use openidea_plugin::mock::MockHost;
-    use openidea_plugin::{ConnectedDataSource, Error};
+    use openidea_plugin::{ConnectedDataSource, Error, PluginDataSource};
     use serde_json::{Value, json};
 
     use super::{
-        SqlParamSpec, SqlParamType, collect_statement_params, collect_test_names_with_locals,
-        config_file_name, disambiguate_source_names, discover_configs, ensure_readonly_query,
-        ensure_safe_statement, expand_placeholders, form_parameters, is_empty_sources_table_error,
-        match_connected_source, parse_config, parse_jdbc_url, parse_properties, parse_toml,
-        parse_yaml_documents, profile_expression_contains_production, statement_sql_preview,
+        SourceHost, SqlConfig, SqlParamSpec, SqlParamType, collect_statement_params,
+        collect_test_names_with_locals, config_file_name, connect_config,
+        disambiguate_source_names, discover_configs, ensure_readonly_query, ensure_safe_statement,
+        expand_placeholders, form_parameters, is_empty_sources_table_error, match_connected_source,
+        parse_config, parse_jdbc_url, parse_properties, parse_toml, parse_yaml_documents,
+        profile_expression_contains_production, source_id_prefix, statement_sql_preview,
     };
     use crate::sql_preview::{SqlDialect, render_with_mapper, render_with_mapper_for_dialect};
     use crate::xml::parse_mapper;
@@ -3496,6 +3573,159 @@ mod tests {
         assert_eq!(
             match_connected_source(&[], &[connected, duplicate], &config),
             None
+        );
+    }
+
+    /// 和 OpenIDEA 一样按数据源 id 保存密码：更新数据源会断开连接，但保留密码；删除时一起清掉。
+    #[derive(Default)]
+    struct FakeHost {
+        sources: RefCell<BTreeMap<String, PluginDataSource>>,
+        passwords: RefCell<BTreeMap<String, String>>,
+        connected: RefCell<BTreeSet<String>>,
+        /// 每次连接时发给数据库的：主机和密码。
+        logins: RefCell<Vec<(String, Option<String>)>>,
+    }
+
+    impl SourceHost for FakeHost {
+        fn owned_sources(&self) -> Result<Vec<String>, Error> {
+            Ok(self.sources.borrow().keys().cloned().collect())
+        }
+        fn upsert(&self, config: &SqlConfig) -> Result<(), Error> {
+            let source = config.source.clone();
+            self.connected.borrow_mut().remove(&source.id);
+            self.sources.borrow_mut().insert(source.id.clone(), source);
+            Ok(())
+        }
+        fn remove(&self, id: &str) -> Result<(), Error> {
+            self.connected.borrow_mut().remove(id);
+            self.passwords.borrow_mut().remove(id);
+            self.sources
+                .borrow_mut()
+                .remove(id)
+                .map(|_| ())
+                .ok_or_else(|| Error::NotFound(id.to_owned()))
+        }
+        fn set_credential(&self, id: &str, password: &str) -> Result<(), Error> {
+            self.passwords
+                .borrow_mut()
+                .insert(id.to_owned(), password.to_owned());
+            Ok(())
+        }
+        fn connect(&self, id: &str) -> Result<(), Error> {
+            let host = self.sources.borrow()[id].host.clone().unwrap_or_default();
+            let password = self.passwords.borrow().get(id).cloned();
+            self.logins.borrow_mut().push((host, password));
+            self.connected.borrow_mut().insert(id.to_owned());
+            Ok(())
+        }
+        fn connected(&self) -> Result<Vec<ConnectedDataSource>, Error> {
+            let sources = self.sources.borrow();
+            Ok(self
+                .connected
+                .borrow()
+                .iter()
+                .map(|id| ConnectedDataSource {
+                    source_id: format!("plugin-{id}"),
+                    name: sources[id].name.clone(),
+                    driver: sources[id].driver.clone(),
+                    database: sources[id].database.clone(),
+                })
+                .collect())
+        }
+    }
+
+    const DEV_YML: &str = "src/main/resources/application-dev.yml";
+
+    fn postgres(host: &str, extra: &str) -> SqlConfig {
+        let text = format!(
+            "spring:\n  datasource:\n    url: jdbc:postgresql://{host}:5432/app\n    username: dev\n{extra}"
+        );
+        parse_config(DEV_YML, &text).unwrap()
+    }
+
+    #[test]
+    fn a_changed_endpoint_never_receives_the_saved_password() {
+        for password_line in [
+            "",
+            "    password: ''\n",
+            "    password: ${MYBATISX_TEST_UNSET_PASSWORD}\n",
+        ] {
+            let host = FakeHost::default();
+            connect_config(&host, &postgres("a.test", "    password: secret-a\n")).unwrap();
+            connect_config(&host, &postgres("b.test", password_line)).unwrap();
+            assert_eq!(
+                *host.logins.borrow(),
+                [
+                    ("a.test".to_owned(), Some("secret-a".to_owned())),
+                    ("b.test".to_owned(), None),
+                ],
+                "{password_line:?}"
+            );
+            // A 的数据源和密码也不留着。
+            assert_eq!(host.sources.borrow().len(), 1);
+            assert!(host.passwords.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_part_of_the_connection_target_gets_its_own_source_id() {
+        let id = |url: &str, user: &str| {
+            let text = format!("spring:\n  datasource:\n    url: {url}\n    username: {user}\n");
+            parse_config(DEV_YML, &text).unwrap().source.id
+        };
+        let targets = [
+            ("jdbc:postgresql://a.test:5432/app", "dev"),
+            ("jdbc:mysql://a.test:5432/app", "dev"),
+            ("jdbc:postgresql://b.test:5432/app", "dev"),
+            ("jdbc:postgresql://a.test:5433/app", "dev"),
+            ("jdbc:postgresql://a.test:5432/other", "dev"),
+            ("jdbc:postgresql://a.test:5432/app", "admin"),
+            ("jdbc:postgresql://a.test:5432/app?sslmode=require", "dev"),
+            ("jdbc:postgresql://a.test:5432/app?sslmode=disable", "dev"),
+        ];
+        let ids: BTreeSet<_> = targets.iter().map(|(url, user)| id(url, user)).collect();
+        assert_eq!(ids.len(), targets.len());
+        assert!(ids.iter().all(|id| id.len() <= 128));
+    }
+
+    #[test]
+    fn the_same_target_keeps_a_password_typed_in_the_ide() {
+        let host = FakeHost::default();
+        let config = postgres("a.test", "");
+        connect_config(&host, &config).unwrap();
+        host.set_credential(&config.source.id, "typed").unwrap();
+        connect_config(&host, &postgres("a.test", "")).unwrap();
+        assert_eq!(
+            host.logins.borrow().last(),
+            Some(&("a.test".to_owned(), Some("typed".to_owned())))
+        );
+    }
+
+    #[test]
+    fn connecting_removes_the_source_of_an_earlier_version_and_no_other() {
+        let host = FakeHost::default();
+        let config = postgres("b.test", "");
+        let other = parse_config(
+            "other/src/main/resources/application-dev.yml",
+            "spring:\n  datasource:\n    url: jdbc:postgresql://c.test:5432/app\n    password: secret-c\n",
+        )
+        .unwrap();
+        connect_config(&host, &other).unwrap();
+        // 0.5.1 及以前的 id 只由路径决定。
+        let mut old = postgres("a.test", "");
+        old.source.id = source_id_prefix(DEV_YML);
+        host.upsert(&old).unwrap();
+        host.set_credential(&old.source.id, "secret-a").unwrap();
+
+        connect_config(&host, &config).unwrap();
+        assert_eq!(
+            host.logins.borrow().last(),
+            Some(&("b.test".to_owned(), None))
+        );
+        assert!(!host.sources.borrow().contains_key(&old.source.id));
+        assert_eq!(
+            host.passwords.borrow().keys().collect::<Vec<_>>(),
+            [&other.source.id]
         );
     }
 }
